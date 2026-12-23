@@ -2,6 +2,17 @@
 /*
  * rmx3366_guard.kpm - APatch / KernelPatch Runtime Security Hardening Module
  * Target: realme RMX3366 (sm8250 / kona / Linux 4.19.157-perf+)
+ *
+ * Features (all dynamically controllable via KPM_CTL0):
+ *   1. fastrpc_gate:   Blocks third-party apps (uid >= 10000) from opening
+ *                      /dev/adsprpc-smd unless allowlisted (defense-in-depth for
+ *                      CVE-2024-43047 / CVE-2023-33063).
+ *   2. bpf_gate:       Blocks third-party apps (uid >= 10000) from sys_bpf
+ *                      while allowing system_server (uid 1000) / liboplusbpf.so.
+ *   3. anti_scan_vfs:  For watched UIDs (configured via ctl0), returns -ENOENT
+ *                      on raw SVC probes to /data/adb, /data/local/chroot,
+ *                      /proc/bus/input/devices, and cross-package
+ *                      /storage/emulated/<n>/Android/(data|obb)/<other_pkg>.
  */
 
 #include <compiler.h>
@@ -123,12 +134,14 @@ static int should_hide_path(const struct watch_entry *we, const char *path)
     if (!path || path[0] != '/')
         return 0;
 
+    /* Hide root / chroot / input device probes */
     if (str_starts_with(path, "/data/adb") ||
         str_starts_with(path, "/data/local/chroot") ||
         str_starts_with(path, "/proc/bus/input")) {
         return 1;
     }
 
+    /* Hide cross-package /storage/emulated/<user>/Android/(data|obb)/<pkg> */
     if (str_starts_with(path, "/storage/emulated/")) {
         p = path + 18;
         while (*p >= '0' && *p <= '9')
@@ -143,6 +156,7 @@ static int should_hide_path(const struct watch_entry *we, const char *path)
         if (*p == '\0')
             return 0;
 
+        /* Allow app's own package directory if configured */
         if (we->own_pkg[0] != '\0') {
             own_len = strlen(we->own_pkg);
             if (!strncmp(p, we->own_pkg, own_len) &&
@@ -153,6 +167,7 @@ static int should_hide_path(const struct watch_entry *we, const char *path)
         return 1;
     }
 
+    /* Also cover /sdcard/Android/(data|obb)/<pkg> */
     if (str_starts_with(path, "/sdcard/Android/data/") ||
         str_starts_with(path, "/sdcard/Android/obb/")) {
         p = str_starts_with(path, "/sdcard/Android/data/") ? (path + 21) : (path + 20);
@@ -217,6 +232,37 @@ static void before_newfstatat(hook_fargs4_t *args, void *udata)
     filter_at_syscall(args);
 }
 
+static void before_statx(hook_fargs5_t *args, void *udata)
+{
+    uid_t uid;
+    struct watch_entry *we;
+    const char __user *filename;
+    char kbuf[PATH_BUF_LEN];
+    long n;
+
+    if (!g_vfs_enabled || g_watch_cnt == 0)
+        return;
+
+    uid = current_uid();
+    we = find_watch_entry(uid);
+    if (!we)
+        return;
+
+    filename = (const char __user *)syscall_argn(args, 1);
+    if (!filename)
+        return;
+
+    n = compat_strncpy_from_user(kbuf, filename, sizeof(kbuf) - 1);
+    if (n <= 0)
+        return;
+    kbuf[sizeof(kbuf) - 1] = '\0';
+
+    if (should_hide_path(we, kbuf)) {
+        args->skip_origin = 1;
+        args->ret = (uint64_t)(-ENOENT);
+    }
+}
+
 /* ---------- KPM Lifecycle & Control ---------- */
 static long rmx3366_guard_init(const char *args, const char *event, void *__user reserved)
 {
@@ -247,7 +293,8 @@ static long rmx3366_guard_init(const char *args, const char *event, void *__user
 
     if (!fp_hook_syscalln(__NR_openat, 4, before_openat, 0, 0) &&
         !fp_hook_syscalln(__NR_faccessat, 3, before_faccessat, 0, 0) &&
-        !fp_hook_syscalln(__NR_newfstatat, 4, before_newfstatat, 0, 0)) {
+        !fp_hook_syscalln(__NR3264_fstatat, 4, before_newfstatat, 0, 0) &&
+        !fp_hook_syscalln(__NR_statx, 5, before_statx, 0, 0)) {
         g_hooked_vfs = 1;
         pr_info("rmx3366-guard: anti_scan_vfs hooks ready\n");
     } else {
@@ -379,7 +426,8 @@ static long rmx3366_guard_exit(void *__user reserved)
     if (g_hooked_vfs) {
         fp_unhook_syscalln(__NR_openat, before_openat, 0);
         fp_unhook_syscalln(__NR_faccessat, before_faccessat, 0);
-        fp_unhook_syscalln(__NR_newfstatat, before_newfstatat, 0);
+        fp_unhook_syscalln(__NR3264_fstatat, before_newfstatat, 0);
+        fp_unhook_syscalln(__NR_statx, before_statx, 0);
     }
     pr_info("rmx3366-guard: unloaded cleanly\n");
     return 0;
