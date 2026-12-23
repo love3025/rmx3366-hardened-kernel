@@ -1,0 +1,139 @@
+name: Build RMX3366 Hardened Kernel (4.19.157-perf+) & APatch KPM
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Maximize free disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout hardening repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl flex \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi git \
+            libelf-dev libssl-dev python3 tar xz-utils zip zstd
+
+      - name: Clone RMX3366 RealmeUI 4.0 (4.19.157) kernel source
+        run: |
+          git clone --depth 1 --branch rui4.0 \
+            https://github.com/ermyltsor/android_kernel_realme_sm8250.git \
+            "$GITHUB_WORKSPACE/kernel_src"
+          head -n 6 "$GITHUB_WORKSPACE/kernel_src/Makefile"
+
+      - name: Apply security hardening patches
+        run: |
+          python3 "$GITHUB_WORKSPACE/patches/apply_patches.py" "$GITHUB_WORKSPACE/kernel_src"
+          git -C "$GITHUB_WORKSPACE/kernel_src" diff --stat
+          git -C "$GITHUB_WORKSPACE/kernel_src" diff > "$GITHUB_WORKSPACE/patch_summary.diff"
+
+      - name: Download Clang 10.0.1 toolchain (matching stock 4.19.157)
+        run: |
+          mkdir -p "$HOME/clang-10"
+          curl -fSL --retry 5 --retry-delay 5 \
+            "https://github.com/ZyCromerZ/Clang/releases/download/10.0.1-20220724-release/Clang-10.0.1-20220724.tar.gz" \
+            | tar -xz -C "$HOME/clang-10"
+          echo "$HOME/clang-10/bin" >> "$GITHUB_PATH"
+          "$HOME/clang-10/bin/clang" --version
+
+      - name: Configure and compile ARM64 kernel Image
+        run: |
+          cd "$GITHUB_WORKSPACE/kernel_src"
+          # Preserve exact 4.19.157-perf+ vermagic string
+          printf '+' > .scmversion
+
+          MAKE_FLAGS=(
+            O=out
+            ARCH=arm64
+            CC=clang
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            LLVM=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          )
+
+          make "${MAKE_FLAGS[@]}" vendor/kona-perf_defconfig
+          cp out/.config "$GITHUB_WORKSPACE/final.config"
+
+          make "${MAKE_FLAGS[@]}" -j"$(nproc)" Image
+
+      - name: Verify compiled kernel Image
+        run: |
+          IMG="$GITHUB_WORKSPACE/kernel_src/out/arch/arm64/boot/Image"
+          ls -lh "$IMG"
+          python3 - "$IMG" << 'PYEOF'
+          import re, sys
+
+          data = open(sys.argv[1], "rb").read()
+          assert data[56:60] == b"ARMd", f"Invalid ARM64 Image magic: {data[56:60]!r}"
+          print(f"[OK] Valid ARM64 Image (size={len(data)} bytes)")
+
+          m = re.search(rb"Linux version 4\.19\.157-perf[^\x00\n]{0,200}", data)
+          assert m, "Could not find 4.19.157-perf banner in Image!"
+          banner = m.group(0).decode("ascii", errors="replace")
+          print(f"[OK] Banner: {banner}")
+          PYEOF
+
+      - name: Build APatch KPM (rmx3366_guard.kpm)
+        run: |
+          git clone --depth 1 https://github.com/bmax121/KernelPatch.git "$GITHUB_WORKSPACE/KernelPatch"
+          make -C "$GITHUB_WORKSPACE/kpm" \
+            TARGET_COMPILE=aarch64-linux-gnu- \
+            KP_DIR="$GITHUB_WORKSPACE/KernelPatch"
+          ls -lh "$GITHUB_WORKSPACE/kpm/rmx3366_guard.kpm"
+          file "$GITHUB_WORKSPACE/kpm/rmx3366_guard.kpm"
+
+      - name: Package release artifacts
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/release"
+          cp "$GITHUB_WORKSPACE/kernel_src/out/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/release/Image"
+          cp "$GITHUB_WORKSPACE/kpm/rmx3366_guard.kpm" "$GITHUB_WORKSPACE/release/rmx3366_guard.kpm"
+          cp "$GITHUB_WORKSPACE/patch_summary.diff" "$GITHUB_WORKSPACE/release/patch_summary.diff"
+          cp "$GITHUB_WORKSPACE/final.config" "$GITHUB_WORKSPACE/release/final.config"
+          cd "$GITHUB_WORKSPACE/release"
+          sha256sum Image rmx3366_guard.kpm patch_summary.diff final.config > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rmx3366-hardened-${{ github.run_number }}
+          path: release/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" \
+            "$GITHUB_WORKSPACE/release/Image" \
+            "$GITHUB_WORKSPACE/release/rmx3366_guard.kpm" \
+            "$GITHUB_WORKSPACE/release/patch_summary.diff" \
+            "$GITHUB_WORKSPACE/release/final.config" \
+            "$GITHUB_WORKSPACE/release/SHA256SUMS.txt" \
+            --title "RMX3366 Hardened Kernel 4.19.157-perf+ & KPM ($TAG)" \
+            --notes "Automated security-hardened build for realme RMX3366 (sm8250 / ColorOS 13.1). Includes fixes for CVE-2026-43499 (GhostLock), CVE-2026-21385, CVE-2023-33106, CVE-2023-33107, CVE-2024-43047, CVE-2023-33063, CVE-2024-26642, ColorOS-safe app-only eBPF gate, hardened sysctl defaults, and rmx3366_guard.kpm."
